@@ -1,27 +1,21 @@
-# elcompresso on a single EC2 instance: API + worker, with their own Redis
-# (job state) and RabbitMQ (job queue).
+# elcompresso in production: API + worker, with their own Redis (job state)
+# and RabbitMQ (job queue). Run by appctl on the server, which sets IMAGE_TAG
+# and writes .env from Infisical; nginx (nginx.conf) proxies the domain to
+# 127.0.0.1:9003.
 #
-# Shared instance with host nginx already on 80/443 (what the GitHub Actions
-# deploy uses): the API listens on 127.0.0.1:${API_PORT}, and deploy/nginx.conf
-# proxies the API domain to it.
-#   docker compose up -d
+# Settings: limits.env (committed, sized for the small instance), then .env
+# (secrets from Infisical; a key there overrides the same key in limits.env).
 #
-# Dedicated instance: also start Caddy, which takes 80/443 and gets the TLS
-# certificate itself.
-#   docker compose --profile caddy up -d --build
-#
-# Settings come from limits.env (committed, sized for a small instance) and
-# then .env (domain, origins, passwords; written by the deploy workflow).
+# To try it locally: IMAGE_TAG=local docker compose -f infra/compose.yaml up --build
 
 name: elcompresso
 
 x-app: &app
-  image: elcompresso-api:latest
+  image: elcompresso:${IMAGE_TAG:-local}
   build: ../backend
   restart: unless-stopped
   env_file:
     - path: limits.env
-      required: false
     - path: .env
       required: false
   environment:
@@ -39,25 +33,20 @@ x-app: &app
       condition: service_healthy
     rabbitmq:
       condition: service_healthy
-  logging:
-    driver: json-file
-    options:
-      max-size: "10m"
-      max-file: "3"
 
 services:
   api:
     <<: *app
     command: ["api"]
     ports:
-      - "127.0.0.1:${API_PORT:-9003}:8080"
-    mem_limit: ${API_MEM_LIMIT:-256m}
+      - "127.0.0.1:9003:8080"
+    mem_limit: 256m
 
   worker:
     <<: *app
     command: ["worker"]
     # Keeps a runaway encode from starving the other apps on the box.
-    mem_limit: ${WORKER_MEM_LIMIT:-768m}
+    mem_limit: 768m
     # Long enough to stop ffmpeg and hand the running job back to the queue.
     stop_grace_period: 40s
     healthcheck:
@@ -76,7 +65,7 @@ services:
       - redis_data:/data
     mem_limit: 96m
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD:-elcompresso}\" --no-auth-warning ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" --no-auth-warning ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -102,26 +91,7 @@ services:
       retries: 10
       start_period: 20s
 
-  caddy:
-    image: caddy:2.10
-    profiles: [caddy]
-    restart: unless-stopped
-    depends_on:
-      - api
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    environment:
-      API_DOMAIN: ${API_DOMAIN:-}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-
 volumes:
   data:
   redis_data:
   rabbitmq_data:
-  caddy_data:
-  caddy_config:

@@ -68,7 +68,7 @@ backend/
   internal/service/jobs.go       job API, worker loop, retries, limits, expiry
   internal/service/uploads.go    direct-upload slots
   internal/port/http/            handlers, rate limiting
-deploy/                          docker-compose (api, worker, redis, rabbitmq), nginx/Caddy, EC2 setup
+infra/                           production compose (api, worker, redis, rabbitmq), nginx site, limits
 ui/                              Next.js frontend
 ```
 
@@ -100,44 +100,15 @@ cd backend && go test ./...        # add -short to skip FFmpeg tests
 
 ### Backend on EC2
 
-1. **Launch an instance**: Ubuntu 24.04, x86_64 or Graviton. Video encoding is CPU bound; a `c7i.large`/`c7g.large` (2 vCPU) is a reasonable start, `c7i.xlarge` or larger for heavier use. Give it 30 GB+ of disk (uploads and results are stored there temporarily).
-2. **Security group**: allow inbound 22 (your IP only), 80 and 443.
-3. **Elastic IP**: allocate one and attach it.
-4. **DNS**: create an `A` record such as `api.yourdomain.com` pointing at the Elastic IP. If you don't have a domain, `<ip-with-dashes>.sslip.io` (e.g. `13-50-1-2.sslip.io`) works and still gets a real certificate.
-5. **Install and configure**:
-   ```bash
-   ssh ubuntu@<elastic-ip>
-   git clone https://github.com/umohsamuel/elcompresso.git && cd elcompresso
-   bash deploy/ec2-setup.sh          # installs Docker, adds swap, creates deploy/.env
-   nano deploy/.env                  # set API_DOMAIN and ALLOWED_ORIGINS
-   cd deploy && sudo docker compose --profile caddy up -d --build
-   curl https://api.yourdomain.com/health
-   ```
-   Caddy obtains and renews the TLS certificate automatically.
+The API runs on a shared EC2 instance (with kakcil and distributed-sockets) set up from the [infra repo](https://github.com/umohsamuel/infra), whose `tutorial.md` explains the whole setup. In short:
 
-**Updating**: `git pull && cd deploy && sudo docker compose --profile caddy up -d --build`.
+- `infra/` in this repo says how the app runs: `compose.yaml` (api, worker, redis, rabbitmq), `nginx.conf` (the API's site, TLS included), `limits.env` (processing limits sized for the box) and `deploy.env` (domain, health check, Infisical project).
+- **Secrets live in Infisical** (project `elcompresso`, environment `prod`; the keys are listed in `infra/.env.example`). The server pulls them on every deploy and checks for changes every 2 minutes, restarting the app when they change. Nothing to update in GitHub.
+- `.github/workflows/deploy-backend.yml` runs on pushes to `prod` that touch `backend/` or `infra/` (or manually). It runs the tests, builds the image, streams it to the server over SSH and runs `appctl deploy`, which pulls secrets, starts the containers, installs the nginx site (getting a certificate the first time), checks `https://elcompresso-api.umohsg.com/health` and rolls back if it fails.
 
-#### Shared instance behind host nginx (GitHub Actions)
+The API binds to `127.0.0.1:9003`; nginx on the host terminates TLS. The API domain needs a DNS record pointing at the instance before the first deploy, or certbot fails.
 
-The live deploy shares an instance with other apps whose host nginx + certbot already own ports 80/443, so Caddy is left out (it's behind the `caddy` compose profile). The API binds to `127.0.0.1:9003` and `deploy/nginx.conf` proxies the API domain to it. Processing limits in `deploy/limits.env` are sized for that box (2 vCPU, ~1 GB free RAM, 20 GB disk): 500 MB uploads, one encode at a time, 2 GB swap added by the workflow.
-
-`.github/workflows/deploy-backend.yml` runs on pushes to `prod` that touch `backend/` or `deploy/` (or manually). It runs the tests, builds the image on the runner, streams it to the instance over SSH, writes `deploy/.env`, starts the container, installs the nginx site and a certbot certificate on the first deploy, and checks `https://<API_DOMAIN>/health`.
-
-It reads the GitHub `production` environment:
-
-```bash
-gh api -X PUT repos/umohsamuel/elcompresso/environments/production
-gh secret set EC2_HOST --env production --body "<elastic-ip>"
-gh secret set EC2_SSH_KEY --env production < ~/.ssh/<key>
-openssl rand -hex 24 | gh secret set REDIS_PASSWORD --env production
-openssl rand -hex 24 | gh secret set RABBITMQ_PASSWORD --env production
-gh variable set API_DOMAIN --env production --body "elcompresso-api.umohsg.com"
-gh variable set ALLOWED_ORIGINS --env production --body "https://elcompresso.umohsg.com,https://elcompresso-*.vercel.app"
-```
-
-The API domain needs a DNS `A` record pointing at the instance before the first deploy, or certbot fails.
-
-**Logs**: `sudo docker compose logs -f api`.
+**On the server**: `sudo appctl status`, `sudo appctl logs elcompresso api`, `sudo appctl rollback elcompresso`.
 
 HTTPS is required: browsers block an HTTPS page on Vercel from calling an `http://` API (mixed content).
 
@@ -152,14 +123,14 @@ With `STORAGE_TYPE=s3`, browsers upload straight to S3 with a presigned POST for
 
 Local storage (`STORAGE_TYPE=local`) keeps the plain multipart upload through the API, so local development needs no AWS account.
 
-Setup (the JSON files are in `deploy/s3/`):
+Setup (the JSON files are in `infra/s3/`):
 
 1. **Bucket**: create one in the instance's region with all public access blocked.
 2. **CORS** (bucket → Permissions → CORS): paste `cors.json`, with your frontend origins.
 3. **Lifecycle** (bucket → Management): add the rules in `lifecycle.json`, which expire uploads that were never turned into jobs, and old results, after a day.
 4. **IAM role**: create a role for EC2 with the policy in `instance-policy.json` (replace `BUCKET_NAME`), then attach it to the instance (Actions → Security → Modify IAM role). No access keys are needed.
 5. **Metadata hop limit**: containers reach the instance role through one extra network hop, so set it to 2 (Actions → Instance settings → Modify instance metadata options → hop limit `2`).
-6. **Config**: set `AWS_BUCKET` and `AWS_REGION` (GitHub `production` variables for the Actions deploy, or `deploy/.env` by hand). The deploy then switches to `STORAGE_TYPE=s3`.
+6. **Config**: set `STORAGE_TYPE=s3`, `AWS_BUCKET` and `AWS_REGION` in Infisical. The server picks them up within 2 minutes.
 
 ### Frontend on Vercel
 
@@ -169,7 +140,7 @@ Setup (the JSON files are in `deploy/s3/`):
 
 ## Configuration
 
-All backend settings are environment variables (see `backend/.env.example` and `deploy/.env.example`).
+All backend settings are environment variables (see `backend/.env.example` and `infra/.env.example`).
 
 | Variable | Default | Description |
 | --- | --- | --- |

@@ -24,7 +24,7 @@ services:
       - "127.0.0.1:5672:5672"
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
-      - ../deploy/rabbitmq.conf:/etc/rabbitmq/conf.d/90-elcompresso.conf:ro
+      - ../infra/rabbitmq.conf:/etc/rabbitmq/conf.d/90-elcompresso.conf:ro
 
 volumes:
   redis_data:
