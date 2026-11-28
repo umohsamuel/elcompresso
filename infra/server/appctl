@@ -3,13 +3,15 @@
 #
 # Every app lives in /opt/apps/<app>/:
 #   compose.yaml, nginx.conf, deploy.env, ...   copied from the app repo's infra/ folder
-#   .env                                        secrets, pulled from Infisical (never edit by hand)
+#   .env                                        secrets, pulled from Infisical on every deploy (never edit by hand)
 #   .state/                                     which image tag is running, and the one before it
+#
+# Secrets change only when you deploy: editing Infisical does nothing until the
+# next deploy or redeploy.
 #
 #   sudo appctl status                   what is running
 #   sudo appctl logs <app> [service]     follow logs
-#   sudo appctl sync [app...]            pull secrets from Infisical; restart apps whose secrets changed
-#   sudo appctl restart <app>            restart an app (re-pulls secrets first)
+#   sudo appctl redeploy <app>           re-pull secrets from Infisical and roll them out (same image)
 #   sudo appctl rollback <app>           go back to the previously deployed image
 #   sudo appctl infisical-login          store the machine identity this server uses for Infisical
 #   sudo appctl add-ci-key <app> <public key>   let one repo's GitHub Actions deploy that app (and only it)
@@ -17,6 +19,7 @@
 # Used by CI over SSH (see add-ci-key), not usually by hand:
 #   appctl load                          read a `docker save` stream on stdin
 #   appctl deploy <app> <tag>            read a tar.gz of infra/ on stdin, then roll out image <app>:<tag>
+#   appctl redeploy <app>                as above, from GitHub's "secrets only" run
 set -euo pipefail
 umask 022
 
@@ -32,7 +35,7 @@ check_app() { [[ ${1:-} =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || die "invalid app name
 check_tag() { [[ ${1:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "invalid image tag '${1:-}'"; }
 need_root() { [ "$(id -u)" = 0 ] || die "run with sudo"; }
 
-# One deploy or sync at a time (the sync timer and a CI deploy can overlap).
+# One deploy at a time (CI runs from different repos can overlap).
 lock() { exec 9>/run/appctl.lock; flock -w 900 9 || die "timed out waiting for another appctl run"; }
 
 list_apps() { for d in "$APPS_DIR"/*/; do [ -f "$d/compose.yaml" ] && basename "$d"; done; return 0; }
@@ -189,8 +192,40 @@ cmd_load() { # stdin: `docker save` stream (plain or gzip)
   fi
 }
 
-cmd_deploy() { # deploy <app> <tag>; stdin: tar.gz of the repo's infra/ folder
+# Rolls out image <app>:<tag> with freshly pulled secrets. If the app doesn't
+# come up healthy, puts back the previous secrets and the previous image.
+rollout() { # rollout <app> <tag>
   local app=$1 tag=$2 dir="$APPS_DIR/$1" prev
+  prev=$(current_tag "$app")
+  [ -f "$dir/.env" ] && cp -p "$dir/.env" "$dir/.env.prev"
+  pull_secrets "$app" || [ $? = 10 ] || exit 1
+
+  # Subshells, so a failure in any step falls through to the rollback below.
+  if ( start "$app" "$tag" ) && ( install_nginx_site "$app" ) && healthy "$app"; then
+    rm -f "$dir/.env.prev"
+    if [ "$prev" != "$tag" ]; then
+      echo "$tag" >"$dir/.state/current"
+      [ -n "$prev" ] && echo "$prev" >"$dir/.state/previous"
+      echo "$tag" >>"$dir/.state/history"
+    fi
+    prune_images "$app"
+    compose "$app" ps
+    log "Deployed $app:$tag"
+    return 0
+  fi
+
+  compose "$app" ps >&2 || true
+  compose "$app" logs --tail=60 >&2 || true
+  [ -f "$dir/.env.prev" ] && mv "$dir/.env.prev" "$dir/.env"
+  if [ -n "$prev" ]; then
+    log "Rolling back to $app:$prev with the previous secrets"
+    start "$app" "$prev" || true
+  fi
+  die "deploy of $app:$tag failed"
+}
+
+cmd_deploy() { # deploy <app> <tag>; stdin: tar.gz of the repo's infra/ folder
+  local app=$1 tag=$2 dir="$APPS_DIR/$1"
   check_app "$app"; check_tag "$tag"
   docker image inspect "$app:$tag" >/dev/null 2>&1 || die "image $app:$tag is not on the server (run load first)"
 
@@ -202,55 +237,18 @@ cmd_deploy() { # deploy <app> <tag>; stdin: tar.gz of the repo's infra/ folder
   lock
   log "Deploying $app:$tag"
   mkdir -p "$dir/.state"
-  rsync -a --delete --exclude=/.env --exclude=/.state "$STAGE/" "$dir/"
-
-  pull_secrets "$app" || [ $? = 10 ] || exit 1
-  prev=$(current_tag "$app")
-
-  # Subshells, so a failure in any step falls through to the rollback below.
-  if ( start "$app" "$tag" ) && ( install_nginx_site "$app" ) && healthy "$app"; then
-    echo "$tag" >"$dir/.state/current"
-    [ -n "$prev" ] && [ "$prev" != "$tag" ] && echo "$prev" >"$dir/.state/previous"
-    echo "$tag" >>"$dir/.state/history"
-    prune_images "$app"
-    compose "$app" ps
-    log "Deployed $app:$tag"
-    return 0
-  fi
-
-  compose "$app" ps >&2 || true
-  compose "$app" logs --tail=60 >&2 || true
-  if [ -n "$prev" ] && [ "$prev" != "$tag" ]; then
-    log "Deploy failed; rolling back to $app:$prev"
-    start "$app" "$prev" || true
-  fi
-  die "deploy of $app:$tag failed"
+  rsync -a --delete --exclude=/.env --exclude=/.env.prev --exclude=/.state "$STAGE/" "$dir/"
+  rollout "$app" "$tag"
 }
 
-cmd_sync() { # sync [app...]; no apps = all of them
-  local apps=("$@") app failed=0
-  [ ${#apps[@]} -gt 0 ] || mapfile -t apps < <(list_apps)
+# Same image and infra files, new secrets: for when you only changed Infisical.
+cmd_redeploy() {
+  local app=$1 tag; check_app "$app"
+  tag=$(current_tag "$app")
+  [ -n "$tag" ] || die "$app has not been deployed yet"
   lock
-  for app in "${apps[@]}"; do
-    check_app "$app"
-    [ -n "$(current_tag "$app")" ] || continue # never deployed
-    if ( pull_secrets "$app" ); then
-      log "$app: secrets changed, restarting"
-      ( compose "$app" up -d --remove-orphans --wait --wait-timeout 240 ) || { failed=1; echo "$app: restart failed" >&2; }
-    else
-      [ $? = 10 ] || failed=1 # 10 = unchanged; anything else was an error, already printed
-    fi
-  done
-  return $failed
-}
-
-cmd_restart() {
-  local app=$1; check_app "$app"
-  [ -n "$(current_tag "$app")" ] || die "$app has not been deployed yet"
-  lock
-  pull_secrets "$app" || [ $? = 10 ] || exit 1
-  compose "$app" up -d --remove-orphans --force-recreate --wait --wait-timeout 240
-  compose "$app" ps
+  log "Redeploying $app:$tag with the current secrets from Infisical"
+  rollout "$app" "$tag"
 }
 
 cmd_rollback() {
@@ -331,7 +329,7 @@ cmd_ci() {
   case "${req[0]:-}:${#req[@]}" in
     load:1)   cmd_load "$app" ;;
     deploy:2) cmd_deploy "$app" "${req[1]}" ;;
-    sync:1)   cmd_sync "$app" ;;
+    redeploy:1) cmd_redeploy "$app" ;;
     *) die "not allowed over CI: '${SSH_ORIGINAL_COMMAND:-}'" ;;
   esac
 }
@@ -339,12 +337,11 @@ cmd_ci() {
 main() {
   local cmd=${1:-help}; shift || true
   case "$cmd" in
-    help|-h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
+    help|-h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
     ci)          need_root; cmd_ci "$@" ;;
     load)        need_root; cmd_load "$@" ;;
     deploy)      need_root; [ $# = 2 ] || die "usage: appctl deploy <app> <tag> < infra.tar.gz"; cmd_deploy "$@" ;;
-    sync)        need_root; cmd_sync "$@" ;;
-    restart)     need_root; [ $# = 1 ] || die "usage: appctl restart <app>"; cmd_restart "$1" ;;
+    redeploy)    need_root; [ $# = 1 ] || die "usage: appctl redeploy <app>"; cmd_redeploy "$1" ;;
     rollback)    need_root; [ $# = 1 ] || die "usage: appctl rollback <app>"; cmd_rollback "$1" ;;
     status)      need_root; cmd_status ;;
     logs)        need_root; check_app "${1:-}"; local app=$1; shift; compose "$app" logs -f --tail=100 "$@" ;;

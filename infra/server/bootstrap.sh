@@ -60,12 +60,15 @@ chmod 755 /etc/letsencrypt/renewal-hooks/deploy/reload-nginx
 nginx -t
 systemctl reload nginx
 
-step "appctl and the Infisical sync timer"
+step "appctl"
 install -m 755 "$here/appctl" /usr/local/sbin/appctl
 install -d -m 755 /opt/apps
-install -m 644 "$here/systemd/appctl-sync.service" "$here/systemd/appctl-sync.timer" /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now appctl-sync.timer
+# Older setups pulled secrets on a timer; now they change only on deploy.
+if [ -f /etc/systemd/system/appctl-sync.timer ]; then
+  systemctl disable --now appctl-sync.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/appctl-sync.timer /etc/systemd/system/appctl-sync.service
+  systemctl daemon-reload
+fi
 
 step "deploy user: what GitHub Actions logs in as (each repo's key can only run appctl for its app)"
 id deploy >/dev/null 2>&1 || useradd --create-home --shell /bin/bash deploy

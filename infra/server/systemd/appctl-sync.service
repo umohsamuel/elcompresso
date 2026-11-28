@@ -1,8 +1,0 @@
-[Unit]
-Description=Pull app secrets from Infisical and restart apps whose secrets changed
-After=docker.service network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/appctl sync

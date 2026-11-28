@@ -1,9 +1,13 @@
 # Tests, builds the API image and hands it to the server, which does the rest
 # (`appctl deploy`: secrets from Infisical, docker compose, nginx, TLS, health
-# check, automatic rollback). See infra/ and the infra repo's tutorial.md.
+# check, automatic rollback). See infra/ and elcompresso's infra/tutorial.md.
+#
+# App secrets live in Infisical and are pulled only when this runs. Changed a
+# secret and nothing else? Actions -> this workflow -> Run workflow -> tick
+# "secrets only": the server re-pulls secrets and restarts on the same image.
 #
 # GitHub needs only: secret DEPLOY_SSH_KEY, variables DEPLOY_HOST and
-# DEPLOY_KNOWN_HOSTS. App secrets live in Infisical, not here.
+# DEPLOY_KNOWN_HOSTS.
 
 name: Deploy backend
 
@@ -15,6 +19,11 @@ on:
       - "infra/**"
       - ".github/workflows/deploy-backend.yml"
   workflow_dispatch:
+    inputs:
+      secrets_only:
+        description: "Secrets only: re-pull secrets from Infisical and restart (no rebuild)"
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-elcompresso
@@ -28,6 +37,7 @@ env:
 
 jobs:
   test:
+    if: ${{ !inputs.secrets_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,12 +53,16 @@ jobs:
 
   deploy:
     needs: test
+    # Runs after tests pass, or straight away for a secrets-only run (tests skipped).
+    if: ${{ !cancelled() && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        if: ${{ !inputs.secrets_only }}
 
       - name: Build image
+        if: ${{ !inputs.secrets_only }}
         run: |
           echo "TAG=${GITHUB_SHA::12}" >> "$GITHUB_ENV"
           docker build -t "$APP:${GITHUB_SHA::12}" backend
@@ -65,7 +79,13 @@ jobs:
           printf 'Host server\n  HostName %s\n  User deploy\n  IdentityFile ~/.ssh/deploy_key\n  ServerAliveInterval 30\n' "$DEPLOY_HOST" > ~/.ssh/config
 
       - name: Upload image
+        if: ${{ !inputs.secrets_only }}
         run: docker save "$APP:$TAG" | gzip | ssh server load
 
       - name: Deploy
+        if: ${{ !inputs.secrets_only }}
         run: tar -czf - -C infra --exclude=.env --exclude=./server --exclude=./tutorial.md . | ssh server deploy "$TAG"
+
+      - name: Redeploy with the latest secrets
+        if: ${{ inputs.secrets_only }}
+        run: ssh server redeploy

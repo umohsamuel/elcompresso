@@ -20,11 +20,12 @@ to the EC2 server, what changed from the old setup, and how to do everyday thing
                                                │  4. docker compose up (waits healthy) │  │
                                                │  5. install nginx site + TLS cert     │  │
                                                │  6. check https://domain/health       │  │
-                                               │  7. failed? roll back to last image   │  │
+                                               │  7. failed? put back the last image   │  │
+                                               │     and the last secrets              │  │
                                                └───────────────────────────────────────┼──┘
                                                                                        │
-                     Infisical (secrets) ◄─────────── every 2 min: "did secrets change?"
-                     you edit secrets here            yes → rewrite .env, restart that app
+                                            Infisical (you edit secrets here) ◄────────┘
+                                            read only during a deploy or redeploy
 ```
 
 Three ideas carry the whole design:
@@ -33,7 +34,8 @@ Three ideas carry the whole design:
    nginx, domain, health check. Change a file there, push, and the server applies it. You
    never hand-edit things on the server.
 2. **Secrets live only in Infisical.** GitHub knows nothing about your app's secrets. The
-   server fetches them itself.
+   server fetches them itself, and only when you deploy, so a secret change goes live at a
+   moment you chose, with the same health check and rollback as a code change.
 3. **The server does the deploying** (`appctl`). CI just builds an image and hands it over,
    so the GitHub workflows are about 50 lines and identical across repos.
 
@@ -55,7 +57,7 @@ or more load than one box handles). At that point look at ECS, Fly.io, or k8s.
 
 | Before | Now |
 | --- | --- |
-| Every app secret was a GitHub secret; changing one meant updating GitHub **and** re-running the whole pipeline | Secrets are in Infisical. Change one there and the server restarts that app within ~2 min. No pipeline, no GitHub. |
+| Every app secret was a GitHub secret; changing one meant updating GitHub **and** re-running the whole pipeline | Secrets are in Infisical. Change one there, then click **Run workflow → secrets only** (no rebuild, under a minute). Nothing in GitHub to edit. |
 | Adding a new env var meant editing the workflow (kakcil wrote `.env` line by line from 25 secrets) | Add it in Infisical. Done. Every key in the project reaches the container. |
 | Each workflow was 100–200 lines of SSH/scp/nginx/certbot logic, all different | Each workflow is the same ~50 lines: build, upload, `deploy`. The logic lives once, in `appctl`. |
 | The admin SSH key (full root) sat in GitHub secrets | Each repo has its own deploy key that can only deploy **its own app**, nothing else (not even `ls`). |
@@ -94,7 +96,6 @@ elcompresso/infra/
     appctl                  the deploy tool, installed as /usr/local/sbin/appctl
     nginx/00-default.conf   port 80: Let's Encrypt checks + redirect to https
     nginx/ssl.conf          shared TLS settings
-    systemd/appctl-sync.*   the "check Infisical every 2 minutes" timer
   tutorial.md               this file
 ```
 
@@ -102,7 +103,7 @@ elcompresso/infra/
 
 ```
 /opt/apps/<app>/              copy of the repo's infra/ (replaced on every deploy)
-/opt/apps/<app>/.env          secrets from Infisical (root-only, rewritten by appctl)
+/opt/apps/<app>/.env          secrets from Infisical (root-only, rewritten on each deploy)
 /opt/apps/<app>/.state/       current / previous image tags (for rollback)
 /etc/infisical/identity.env   the server's Infisical login (root-only)
 /etc/nginx/sites-enabled/     00-default.conf + one <app>.conf per app
@@ -126,7 +127,7 @@ Next free port: **9005**.
 Already done for you:
 
 - [x] Server bootstrapped (`server/bootstrap.sh`): nginx, certbot, Infisical CLI, 2 GB swap,
-      Docker log rotation, `appctl`, sync timer, `deploy` user
+      Docker log rotation, `appctl`, `deploy` user
 - [x] One deploy key per repo, added to the server with `appctl add-ci-key`, private half
       stored as the `DEPLOY_SSH_KEY` GitHub secret (and the local copy deleted)
 - [x] GitHub variables `DEPLOY_HOST` and `DEPLOY_KNOWN_HOSTS` set in all three repos
@@ -239,17 +240,23 @@ Push to the deploy branch. That's it. To redeploy without a code change: repo �
 
 ### Change a secret
 
-Edit it in Infisical (Production environment, the app's folder). Within ~2 minutes the server notices, rewrites
-that app's `.env` and recreates its containers. To apply it immediately:
+1. Edit it in Infisical (Production environment, the app's folder). Nothing happens yet.
+2. Apply it: repo → **Actions** → the deploy workflow → **Run workflow** → tick
+   **Secrets only** → Run. That skips the tests and the build; the server re-pulls the
+   secrets and restarts the app on the image it's already running. Or, on the server:
 
-```bash
-sudo appctl sync kakcil        # or: sudo appctl sync   (all apps)
-```
+   ```bash
+   sudo appctl redeploy kakcil
+   ```
+
+Either way it's a real deploy: health check, and if the app doesn't come up healthy, the
+previous `.env` is put back and the app restarted with it. A normal code deploy also picks up
+whatever is in Infisical at that moment, so don't leave half-finished secret edits lying around.
 
 ### Add a new env var
 
-Add it to the app's folder in Infisical. Every key in that folder is passed to the app containers. No compose or
-workflow change needed. (For elcompresso, a key in Infisical also overrides the same key in
+Add it to the app's folder in Infisical, then deploy (or **secrets only**, as above). Every key
+in that folder is passed to the app containers. No compose or workflow change needed. (For elcompresso, a key in Infisical also overrides the same key in
 `infra/limits.env`.)
 
 ### Change nginx, ports, memory limits, containers
@@ -265,7 +272,6 @@ sudo appctl status                       # every app, its image tag, containers,
 sudo appctl logs kakcil                  # follow logs (Ctrl+C to stop)
 sudo appctl logs elcompresso worker      # one service of an app
 docker stats                             # live CPU/RAM per container
-journalctl -u appctl-sync -n 50          # what the secret sync did recently
 ```
 
 ### Roll back
@@ -282,7 +288,8 @@ Or revert the commit and push. That's the better long-term fix.
 ### Restart an app
 
 ```bash
-sudo appctl restart elcompresso
+sudo appctl redeploy elcompresso   # re-pulls secrets; only containers whose config changed are recreated
+cd /opt/apps/elcompresso && sudo docker compose -p elcompresso restart worker   # plain restart of one service
 ```
 
 ---
@@ -305,12 +312,32 @@ Read `server/appctl`: it's one bash file, written to be read. In order:
 6. **Health check**: requests `https://<domain><path>` for each `HEALTH_PATHS` entry,
    through nginx on the server itself, for up to 90 s.
 7. **On success** records the tag (for rollback) and deletes images older than the previous
-   one (the disk is small). **On failure** prints the container logs and starts the
-   previous image again.
+   one (the disk is small). **On failure** prints the container logs, puts back the previous
+   `.env` (kept as `.env.prev` during the deploy) and starts the previous image again.
 
-The **sync timer** (`appctl-sync.timer`, every 2 minutes) runs `appctl sync`: for each deployed
-app, export secrets, compare with the current `.env`, and only if different, replace it and run
-`docker compose up -d` (compose recreates just the containers whose config changed).
+`appctl redeploy <app>` is steps 3–7 with the image that's already running: the
+"secrets only" button.
+
+### Why secrets sit in a `.env` file at all
+
+"Injected at runtime" sounds like the secret never touches the server, but every option ends
+with the secret inside the running process, as environment variables or a variable in your
+code. The only question is how it gets there:
+
+| Option | What sits on the server | Catch |
+| --- | --- | --- |
+| **appctl writes `.env`, Docker passes it to the container** (this setup) | `.env`, root-only | Docker also stores container env in `/var/lib/docker`, and `docker inspect` shows it, so root can read it anyway |
+| `infisical run -- your-app` inside the container, or the Infisical SDK in your code | The machine identity's client secret, in every container | Worse, not better: one leaked container leaks a key that reads **all** secrets, not just that app's. And the app can't start if Infisical is down |
+| AWS IAM role (what S3 uses) | Nothing: AWS hands the server short-lived credentials | Only works for AWS services, not for a Redis password |
+
+Someone with root on the box can read a running process's environment (`/proc/<pid>/environ`)
+no matter what, so a root-only `.env` doesn't add real exposure. What a secrets manager buys
+you is a **single source of truth outside git and GitHub**, per-folder access control, an audit
+log of who changed what, version history, and one place to rotate. That's what you have now.
+
+The one real upgrade left: Infisical supports **AWS Auth** for machine identities, which would
+let the server log in to Infisical with its IAM role instead of the client secret in
+`/etc/infisical/identity.env`, so no long-lived secret on the server at all.
 
 ### How CI is locked down
 
@@ -321,7 +348,7 @@ command="sudo -n /usr/local/sbin/appctl ci kakcil",restrict ssh-ed25519 AAAA… 
 ```
 
 Whatever command the workflow sends, SSH runs `appctl ci kakcil` instead and passes the
-requested command along. `appctl ci` only accepts `load`, `deploy <tag>` and `sync`, and only
+requested command along. `appctl ci` only accepts `load`, `deploy <tag>` and `redeploy`, and only
 images named `kakcil:*`. `restrict` turns off port forwarding, terminals, etc. So a leaked
 kakcil deploy key can redeploy kakcil, and nothing else.
 
@@ -375,7 +402,7 @@ Keep dev values in the Development environment and prod values in Production.
 
 ### 7.4 Rotate a leaked secret
 
-Change it in Infisical → wait 2 min (or `sudo appctl sync <app>`). For JWT/cookie secrets
+Change it in Infisical → **Run workflow → secrets only** (or `sudo appctl redeploy <app>`). For JWT/cookie secrets
 everyone gets logged out, which is what you want after a leak.
 
 ### 7.5 Rotate the Infisical machine identity

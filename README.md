@@ -103,7 +103,7 @@ cd backend && go test ./...        # add -short to skip FFmpeg tests
 The API runs on a shared EC2 instance (with kakcil and distributed-sockets) set up by the scripts in `infra/server/` ([`infra/tutorial.md`](infra/tutorial.md) explains the whole setup). In short:
 
 - `infra/` in this repo says how the app runs: `compose.yaml` (api, worker, redis, rabbitmq), `nginx.conf` (the API's site, TLS included), `limits.env` (processing limits sized for the box) and `deploy.env` (domain, health check, Infisical project).
-- **Secrets live in Infisical** (folder `/elcompresso` of the Infisical project, environment `prod`; the keys are listed in `infra/.env.example`). The server pulls them on every deploy and checks for changes every 2 minutes, restarting the app when they change. Nothing to update in GitHub.
+- **Secrets live in Infisical** (folder `/elcompresso` of the Infisical project, environment `prod`; the keys are listed in `infra/.env.example`). The server pulls them only on deploy: after changing one, run the workflow by hand with **secrets only** ticked (no rebuild), or `sudo appctl redeploy elcompresso` on the server. Nothing to update in GitHub.
 - `.github/workflows/deploy-backend.yml` runs on pushes to `prod` that touch `backend/` or `infra/` (or manually). It runs the tests, builds the image, streams it to the server over SSH and runs `appctl deploy`, which pulls secrets, starts the containers, installs the nginx site (getting a certificate the first time), checks `https://elcompresso-api.umohsg.com/health` and rolls back if it fails.
 
 The API binds to `127.0.0.1:9003`; nginx on the host terminates TLS. The API domain needs a DNS record pointing at the instance before the first deploy, or certbot fails.
