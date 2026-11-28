@@ -1,9 +1,7 @@
 [
   {
     "AllowedOrigins": [
-      "https://elcompresso.umohsg.com",
-      "https://elcompresso-*.vercel.app",
-      "http://localhost:3000"
+      "https://elcompresso.umohsg.com"
     ],
     "AllowedMethods": ["POST", "GET"],
     "AllowedHeaders": ["*"],
