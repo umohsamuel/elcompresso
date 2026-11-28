@@ -100,10 +100,10 @@ cd backend && go test ./...        # add -short to skip FFmpeg tests
 
 ### Backend on EC2
 
-The API runs on a shared EC2 instance (with kakcil and distributed-sockets) set up from the [infra repo](https://github.com/umohsamuel/infra), whose `tutorial.md` explains the whole setup. In short:
+The API runs on a shared EC2 instance (with kakcil and distributed-sockets) set up by the scripts in `infra/server/` ([`infra/tutorial.md`](infra/tutorial.md) explains the whole setup). In short:
 
 - `infra/` in this repo says how the app runs: `compose.yaml` (api, worker, redis, rabbitmq), `nginx.conf` (the API's site, TLS included), `limits.env` (processing limits sized for the box) and `deploy.env` (domain, health check, Infisical project).
-- **Secrets live in Infisical** (project `elcompresso`, environment `prod`; the keys are listed in `infra/.env.example`). The server pulls them on every deploy and checks for changes every 2 minutes, restarting the app when they change. Nothing to update in GitHub.
+- **Secrets live in Infisical** (folder `/elcompresso` of the Infisical project, environment `prod`; the keys are listed in `infra/.env.example`). The server pulls them on every deploy and checks for changes every 2 minutes, restarting the app when they change. Nothing to update in GitHub.
 - `.github/workflows/deploy-backend.yml` runs on pushes to `prod` that touch `backend/` or `infra/` (or manually). It runs the tests, builds the image, streams it to the server over SSH and runs `appctl deploy`, which pulls secrets, starts the containers, installs the nginx site (getting a certificate the first time), checks `https://elcompresso-api.umohsg.com/health` and rolls back if it fails.
 
 The API binds to `127.0.0.1:9003`; nginx on the host terminates TLS. The API domain needs a DNS record pointing at the instance before the first deploy, or certbot fails.
@@ -130,7 +130,7 @@ Setup (the JSON files are in `infra/s3/`):
 3. **Lifecycle** (bucket → Management): add the rules in `lifecycle.json`, which expire uploads that were never turned into jobs, and old results, after a day.
 4. **IAM role**: create a role for EC2 with the policy in `instance-policy.json` (replace `BUCKET_NAME`), then attach it to the instance (Actions → Security → Modify IAM role). No access keys are needed.
 5. **Metadata hop limit**: containers reach the instance role through one extra network hop, so set it to 2 (Actions → Instance settings → Modify instance metadata options → hop limit `2`).
-6. **Config**: set `STORAGE_TYPE=s3`, `AWS_BUCKET` and `AWS_REGION` in Infisical. The server picks them up within 2 minutes.
+6. **Config**: `STORAGE_TYPE=s3`, `AWS_BUCKET` and `AWS_REGION` are set in `infra/limits.env` (production uses S3).
 
 ### Frontend on Vercel
 

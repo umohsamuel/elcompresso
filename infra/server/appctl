@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# appctl: deploys and runs the apps on this server.
+#
+# Every app lives in /opt/apps/<app>/:
+#   compose.yaml, nginx.conf, deploy.env, ...   copied from the app repo's infra/ folder
+#   .env                                        secrets, pulled from Infisical (never edit by hand)
+#   .state/                                     which image tag is running, and the one before it
+#
+#   sudo appctl status                   what is running
+#   sudo appctl logs <app> [service]     follow logs
+#   sudo appctl sync [app...]            pull secrets from Infisical; restart apps whose secrets changed
+#   sudo appctl restart <app>            restart an app (re-pulls secrets first)
+#   sudo appctl rollback <app>           go back to the previously deployed image
+#   sudo appctl infisical-login          store the machine identity this server uses for Infisical
+#   sudo appctl add-ci-key <app> <public key>   let one repo's GitHub Actions deploy that app (and only it)
+#
+# Used by CI over SSH (see add-ci-key), not usually by hand:
+#   appctl load                          read a `docker save` stream on stdin
+#   appctl deploy <app> <tag>            read a tar.gz of infra/ on stdin, then roll out image <app>:<tag>
+set -euo pipefail
+umask 022
+
+APPS_DIR=/opt/apps
+IDENTITY=/etc/infisical/identity.env
+CI_KEYS=/home/deploy/.ssh/authorized_keys
+KEEP_IMAGES=2 # current + previous (for rollback); the disk is small
+
+log() { printf '\033[1m==> %s\033[0m\n' "$*" >&2; }
+die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+check_app() { [[ ${1:-} =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || die "invalid app name '${1:-}'"; }
+check_tag() { [[ ${1:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "invalid image tag '${1:-}'"; }
+need_root() { [ "$(id -u)" = 0 ] || die "run with sudo"; }
+
+# One deploy or sync at a time (the sync timer and a CI deploy can overlap).
+lock() { exec 9>/run/appctl.lock; flock -w 900 9 || die "timed out waiting for another appctl run"; }
+
+list_apps() { for d in "$APPS_DIR"/*/; do [ -f "$d/compose.yaml" ] && basename "$d"; done; return 0; }
+
+# Reads KEY=value from the app's deploy.env. The file comes from the repo, so it
+# is parsed, never sourced.
+conf() {
+  local file="$APPS_DIR/$1/deploy.env"
+  [ -f "$file" ] || die "$file is missing"
+  sed -n "s/^$2=//p" "$file" | tail -n1 | sed -e "s/^[\"']//" -e "s/[\"']\$//"
+}
+
+current_tag() { cat "$APPS_DIR/$1/.state/current" 2>/dev/null || true; }
+
+compose() {
+  local app=$1; shift
+  local tag=${IMAGE_TAG:-$(current_tag "$app")}
+  tag=${tag:-none}
+  IMAGE_TAG=$tag docker compose \
+    --project-name "$app" \
+    --project-directory "$APPS_DIR/$app" \
+    -f "$APPS_DIR/$app/compose.yaml" "$@"
+}
+
+# ---------------------------------------------------------------- secrets ---
+
+infisical_token() {
+  [ -f "$IDENTITY" ] || die "Infisical is not set up on this server: run 'sudo appctl infisical-login'"
+  local INFISICAL_CLIENT_ID="" INFISICAL_CLIENT_SECRET="" INFISICAL_DOMAIN=""
+  # shellcheck disable=SC1090
+  . "$IDENTITY"
+  INFISICAL_DISABLE_TELEMETRY=1 infisical login --method=universal-auth \
+    --client-id="$INFISICAL_CLIENT_ID" --client-secret="$INFISICAL_CLIENT_SECRET" \
+    --domain="$INFISICAL_DOMAIN" --plain --silent
+}
+
+infisical_domain() { sed -n 's/^INFISICAL_DOMAIN=//p' "$IDENTITY"; }
+
+# Writes the app's secrets to /opt/apps/<app>/.env.
+# Returns 0 when they changed, 10 when they are the same as before
+# (anything else is an error).
+pull_secrets() {
+  local app=$1 dir="$APPS_DIR/$1" project env path token tmp
+  project=$(conf "$app" INFISICAL_PROJECT_ID)
+  env=$(conf "$app" INFISICAL_ENV); env=${env:-prod}
+  path=$(conf "$app" INFISICAL_PATH); path=${path:-/}
+  [ -n "$project" ] || die "$app: INFISICAL_PROJECT_ID is empty in infra/deploy.env"
+  token=$(infisical_token) || die "could not log in to Infisical (check 'sudo appctl infisical-login')"
+
+  tmp=$(mktemp "$dir/.env.XXXXXX"); chmod 600 "$tmp"
+  if ! INFISICAL_DISABLE_TELEMETRY=1 infisical export --silent --token="$token" \
+      --domain="$(infisical_domain)" --projectId="$project" --env="$env" --path="$path" \
+      --format=dotenv --expand=false >"$tmp"; then
+    rm -f "$tmp"; die "$app: could not read secrets from Infisical (project $project, env $env, folder $path)"
+  fi
+  # An empty answer is far more likely a mistake (wrong env or folder, identity
+  # removed from the project) than intended; keep the last good secrets.
+  if ! grep -q '=' "$tmp"; then
+    rm -f "$tmp"; die "$app: Infisical returned no secrets for env '$env' folder '$path'; keeping the current .env"
+  fi
+  if [ -f "$dir/.env" ] && [ "$(sort "$tmp" | sha256sum)" = "$(sort "$dir/.env" | sha256sum)" ]; then
+    rm -f "$tmp"; return 10
+  fi
+  mv "$tmp" "$dir/.env"
+  return 0
+}
+
+# ------------------------------------------------------------------ nginx ---
+
+install_nginx_site() {
+  local app=$1 dir="$APPS_DIR/$1" site="/etc/nginx/sites-available/$1.conf" backup="" d
+  [ -f "$dir/nginx.conf" ] || return 0
+
+  for d in $(conf "$app" DOMAINS); do
+    if [ ! -f "/etc/letsencrypt/live/$d/fullchain.pem" ]; then
+      log "Getting a TLS certificate for $d"
+      certbot certonly --webroot -w /var/www/certbot --cert-name "$d" -d "$d" \
+        --non-interactive --agree-tos --register-unsafely-without-email \
+        || die "certbot failed for $d: check DNS points here and ports 80/443 are open"
+    fi
+  done
+
+  if [ -f "$site" ] && cmp -s "$dir/nginx.conf" "$site"; then return 0; fi
+  log "Updating nginx site $app"
+  if [ -f "$site" ]; then backup=$(mktemp); cp "$site" "$backup"; fi
+  install -m 644 "$dir/nginx.conf" "$site"
+  ln -sf "$site" "/etc/nginx/sites-enabled/$app.conf"
+  if ! nginx -t 2>/tmp/nginx-test.log; then
+    cat /tmp/nginx-test.log >&2
+    if [ -n "$backup" ]; then mv "$backup" "$site"; else rm -f "$site" "/etc/nginx/sites-enabled/$app.conf"; fi
+    die "the new nginx.conf for $app is invalid; kept the previous one"
+  fi
+  rm -f "$backup"
+  systemctl reload nginx
+}
+
+# Calls each HEALTH_PATHS entry through nginx (TLS and all) on this machine.
+healthy() {
+  local app=$1 domain paths p i ok
+  domain=$(conf "$app" DOMAINS | awk '{print $1}')
+  paths=$(conf "$app" HEALTH_PATHS)
+  [ -n "$domain" ] && [ -n "$paths" ] || return 0
+  for i in $(seq 1 30); do
+    ok=1
+    for p in $paths; do
+      curl -fsS -o /dev/null --max-time 5 --resolve "$domain:443:127.0.0.1" "https://$domain$p" || ok=0
+    done
+    [ $ok = 1 ] && { log "$app is healthy (https://$domain)"; return 0; }
+    sleep 3
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------- deploys ---
+
+start() { # start <app> <tag>
+  IMAGE_TAG=$2 compose "$1" up -d --remove-orphans --wait --wait-timeout 240
+}
+
+prune_images() {
+  local app=$1 keep
+  keep=$(tail -n "$KEEP_IMAGES" "$APPS_DIR/$app/.state/history" 2>/dev/null || true)
+  docker image ls "$app" --format '{{.Tag}}' | while read -r t; do
+    grep -qxF "$t" <<<"$keep" || docker image rm "$app:$t" >/dev/null 2>&1 || true
+  done
+  docker image prune -f >/dev/null
+}
+
+cmd_load() { # stdin: `docker save` stream (plain or gzip)
+  local only_app=${1:-} out name
+  out=$(docker load) || die "docker load failed"
+  echo "$out"
+  if [ -n "$only_app" ]; then
+    # A repo's CI key may only load images for its own app.
+    while read -r name; do
+      if [ "${name%%:*}" != "$only_app" ]; then
+        docker image rm "$name" >/dev/null 2>&1 || true
+        die "image '$name' is not an image of $only_app"
+      fi
+    done < <(sed -n 's/^Loaded image: //p' <<<"$out")
+  fi
+}
+
+cmd_deploy() { # deploy <app> <tag>; stdin: tar.gz of the repo's infra/ folder
+  local app=$1 tag=$2 dir="$APPS_DIR/$1" stage prev
+  check_app "$app"; check_tag "$tag"
+  docker image inspect "$app:$tag" >/dev/null 2>&1 || die "image $app:$tag is not on the server (run load first)"
+
+  stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
+  tar -xzf - -C "$stage" --no-same-owner --no-same-permissions
+  [ -f "$stage/compose.yaml" ] && [ -f "$stage/deploy.env" ] || die "infra/ must contain compose.yaml and deploy.env"
+
+  lock
+  log "Deploying $app:$tag"
+  mkdir -p "$dir/.state"
+  rsync -a --delete --exclude=/.env --exclude=/.state "$stage/" "$dir/"
+
+  pull_secrets "$app" || [ $? = 10 ] || exit 1
+  prev=$(current_tag "$app")
+
+  # Subshells, so a failure in any step falls through to the rollback below.
+  if ( start "$app" "$tag" ) && ( install_nginx_site "$app" ) && healthy "$app"; then
+    echo "$tag" >"$dir/.state/current"
+    [ -n "$prev" ] && [ "$prev" != "$tag" ] && echo "$prev" >"$dir/.state/previous"
+    echo "$tag" >>"$dir/.state/history"
+    prune_images "$app"
+    compose "$app" ps
+    log "Deployed $app:$tag"
+    return 0
+  fi
+
+  compose "$app" ps >&2 || true
+  compose "$app" logs --tail=60 >&2 || true
+  if [ -n "$prev" ] && [ "$prev" != "$tag" ]; then
+    log "Deploy failed; rolling back to $app:$prev"
+    start "$app" "$prev" || true
+  fi
+  die "deploy of $app:$tag failed"
+}
+
+cmd_sync() { # sync [app...]; no apps = all of them
+  local apps=("$@") app failed=0
+  [ ${#apps[@]} -gt 0 ] || mapfile -t apps < <(list_apps)
+  lock
+  for app in "${apps[@]}"; do
+    check_app "$app"
+    [ -n "$(current_tag "$app")" ] || continue # never deployed
+    if ( pull_secrets "$app" ); then
+      log "$app: secrets changed, restarting"
+      ( compose "$app" up -d --remove-orphans --wait --wait-timeout 240 ) || { failed=1; echo "$app: restart failed" >&2; }
+    else
+      [ $? = 10 ] || failed=1 # 10 = unchanged; anything else was an error, already printed
+    fi
+  done
+  return $failed
+}
+
+cmd_restart() {
+  local app=$1; check_app "$app"
+  [ -n "$(current_tag "$app")" ] || die "$app has not been deployed yet"
+  lock
+  pull_secrets "$app" || [ $? = 10 ] || exit 1
+  compose "$app" up -d --remove-orphans --force-recreate --wait --wait-timeout 240
+  compose "$app" ps
+}
+
+cmd_rollback() {
+  local app=$1 dir="$APPS_DIR/$1" prev cur
+  check_app "$app"
+  prev=$(cat "$dir/.state/previous" 2>/dev/null) || die "$app has no previous deploy"
+  cur=$(current_tag "$app")
+  docker image inspect "$app:$prev" >/dev/null 2>&1 || die "image $app:$prev was already removed"
+  lock
+  log "Rolling $app back from $cur to $prev"
+  start "$app" "$prev"
+  echo "$prev" >"$dir/.state/current"; echo "$cur" >"$dir/.state/previous"
+  healthy "$app" || die "$app:$prev is not healthy either"
+}
+
+cmd_status() {
+  local app
+  for app in $(list_apps); do
+    printf '\n\033[1m%s\033[0m  image %s:%s  (%s)\n' "$app" "$app" "$(current_tag "$app")" "$(conf "$app" DOMAINS)"
+    compose "$app" ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
+  done
+  printf '\n'; free -h | head -2; df -h / | tail -1
+}
+
+cmd_infisical_login() {
+  local domain id secret
+  read -rp "Infisical URL [https://app.infisical.com, or https://eu.infisical.com]: " domain
+  domain=${domain:-https://app.infisical.com}
+  read -rp "Machine identity Client ID: " id
+  read -rsp "Machine identity Client Secret (hidden): " secret; echo
+  install -d -m 700 /etc/infisical
+  ( umask 077; printf 'INFISICAL_DOMAIN=%s\nINFISICAL_CLIENT_ID=%s\nINFISICAL_CLIENT_SECRET=%s\n' "$domain" "$id" "$secret" >"$IDENTITY" )
+  infisical_token >/dev/null && log "Logged in to Infisical. Saved to $IDENTITY (root only)."
+}
+
+cmd_add_ci_key() { # add-ci-key <app> <ssh public key...>
+  local app=$1; shift; check_app "$app"
+  local key="$*"
+  [[ $key =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+ ]] || die "expected an ssh-ed25519 public key"
+  install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
+  touch "$CI_KEYS"; chown deploy:deploy "$CI_KEYS"; chmod 600 "$CI_KEYS"
+  sed -i "/ appctl ci $app\"/d" "$CI_KEYS" # one key per app
+  echo "command=\"sudo -n /usr/local/sbin/appctl ci $app\",restrict $key" >>"$CI_KEYS"
+  log "GitHub Actions for $app can now deploy $app (and nothing else)."
+}
+
+# A repo's deploy key runs `appctl ci <app>` whatever command it sends; the
+# command it asked for arrives in SSH_ORIGINAL_COMMAND and must be one of these.
+cmd_ci() {
+  local app=$1; check_app "$app"
+  set -f; read -ra req <<<"${SSH_ORIGINAL_COMMAND:-}"; set +f
+  case "${req[0]:-}:${#req[@]}" in
+    load:1)   cmd_load "$app" ;;
+    deploy:2) cmd_deploy "$app" "${req[1]}" ;;
+    sync:1)   cmd_sync "$app" ;;
+    *) die "not allowed over CI: '${SSH_ORIGINAL_COMMAND:-}'" ;;
+  esac
+}
+
+main() {
+  local cmd=${1:-help}; shift || true
+  case "$cmd" in
+    help|-h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
+    ci)          need_root; cmd_ci "$@" ;;
+    load)        need_root; cmd_load "$@" ;;
+    deploy)      need_root; [ $# = 2 ] || die "usage: appctl deploy <app> <tag> < infra.tar.gz"; cmd_deploy "$@" ;;
+    sync)        need_root; cmd_sync "$@" ;;
+    restart)     need_root; [ $# = 1 ] || die "usage: appctl restart <app>"; cmd_restart "$1" ;;
+    rollback)    need_root; [ $# = 1 ] || die "usage: appctl rollback <app>"; cmd_rollback "$1" ;;
+    status)      need_root; cmd_status ;;
+    logs)        need_root; check_app "${1:-}"; local app=$1; shift; compose "$app" logs -f --tail=100 "$@" ;;
+    infisical-login) need_root; cmd_infisical_login ;;
+    add-ci-key)  need_root; [ $# -ge 2 ] || die "usage: appctl add-ci-key <app> <public key>"; cmd_add_ci_key "$@" ;;
+    *) die "unknown command '$cmd' (try: appctl help)" ;;
+  esac
+}
+
+main "$@"

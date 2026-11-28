@@ -68,4 +68,4 @@ jobs:
         run: docker save "$APP:$TAG" | gzip | ssh server load
 
       - name: Deploy
-        run: tar -czf - -C infra --exclude=.env . | ssh server deploy "$TAG"
+        run: tar -czf - -C infra --exclude=.env --exclude=./server --exclude=./tutorial.md . | ssh server deploy "$TAG"
