@@ -261,15 +261,41 @@ cmd_status() {
   printf '\n'; free -h | head -2; df -h / | tail -1
 }
 
+try_universal_auth() { # try_universal_auth <domain> <client id> <client secret>
+  INFISICAL_DISABLE_TELEMETRY=1 infisical login --method=universal-auth \
+    --client-id="$2" --client-secret="$3" --domain="$1" --plain --silent >/dev/null 2>&1
+}
+
 cmd_infisical_login() {
-  local domain id secret
-  read -rp "Infisical URL [https://app.infisical.com, or https://eu.infisical.com]: " domain
-  domain=${domain:-https://app.infisical.com}
+  local domain id secret other=""
+  echo "Infisical URL: the address in your browser when you're logged in to Infisical."
+  read -rp "  [https://app.infisical.com (US), or https://eu.infisical.com (EU)]: " domain
   read -rp "Machine identity Client ID: " id
   read -rsp "Machine identity Client Secret (hidden): " secret; echo
+  # Pasted values often carry stray spaces or a trailing slash.
+  domain=$(printf '%s' "${domain:-https://app.infisical.com}" | tr -d '[:space:]'); domain=${domain%/}
+  id=$(printf '%s' "$id" | tr -d '[:space:]')
+  secret=$(printf '%s' "$secret" | tr -d '[:space:]')
+  [ -n "$id" ] && [ -n "$secret" ] || die "the Client ID and Client Secret can't be empty"
+
+  if ! try_universal_auth "$domain" "$id" "$secret"; then
+    case $domain in
+      *://eu.infisical.com*)  other=https://app.infisical.com ;;
+      *://app.infisical.com*) other=https://eu.infisical.com ;;
+    esac
+    if [ -n "$other" ] && try_universal_auth "$other" "$id" "$secret"; then
+      log "These credentials belong to $other (not $domain); using $other."
+      domain=$other
+    else
+      die "Infisical rejected this Client ID / Client Secret${other:+ on both regions}.
+Check: the identity uses Universal Auth; you pasted the client secret's VALUE (shown once,
+when you create it), not its name; and the Client ID is from the same identity.
+If unsure, create a new client secret on the identity and try again. Nothing was saved."
+    fi
+  fi
   install -d -m 700 /etc/infisical
   ( umask 077; printf 'INFISICAL_DOMAIN=%s\nINFISICAL_CLIENT_ID=%s\nINFISICAL_CLIENT_SECRET=%s\n' "$domain" "$id" "$secret" >"$IDENTITY" )
-  infisical_token >/dev/null && log "Logged in to Infisical. Saved to $IDENTITY (root only)."
+  log "Logged in to Infisical ($domain). Saved to $IDENTITY (readable by root only)."
 }
 
 cmd_add_ci_key() { # add-ci-key <app> <ssh public key...>
