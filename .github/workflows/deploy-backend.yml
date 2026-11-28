@@ -17,11 +17,6 @@ on:
     paths:
       - "backend/**"
       - "infra/**"
-      # Not sent to the server: S3 settings (pasted in the AWS console), the
-      # server setup scripts (installed with bootstrap.sh) and the tutorial.
-      - "!infra/s3/**"
-      - "!infra/server/**"
-      - "!infra/tutorial.md"
       - ".github/workflows/deploy-backend.yml"
   workflow_dispatch:
     inputs:
