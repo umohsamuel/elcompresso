@@ -420,7 +420,7 @@ gh variable set DEPLOY_KNOWN_HOSTS -R umohsamuel/<repo> --body "$(ssh-keyscan <n
 | `Infisical returned no secrets for env 'prod' folder '/x'` | the secrets are in Development instead of Production, or the folder is named differently from `INFISICAL_PATH` |
 | `certbot failed` | DNS doesn't point at the server yet, port 80 closed in the security group, or Cloudflare "Always Use HTTPS" blocking the http challenge (turn it off, or set SSL mode to Full) |
 | Deploy fails at the health check | the printed container logs; `sudo appctl logs <app>` |
-| Browser gets 521/522 from Cloudflare | app down (`sudo appctl status`) or port 443 closed in the security group |
+| Browser gets 521/522 from Cloudflare | app down (`sudo appctl status`), or port 443 closed in the AWS security group or the server's firewall (`sudo ufw status` must show `Nginx Full`) |
 | Browser gets 525/526 | TLS between Cloudflare and nginx: certificate missing/expired (`sudo certbot certificates`) |
 | Disk full | `df -h /`, `docker system df`, `sudo docker system prune` (removes stopped containers and unused images) |
 | Out of memory / app killed | `docker stats`, `dmesg -T | grep -i kill`; lower `mem_limit` elsewhere or resize the instance |

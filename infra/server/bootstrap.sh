@@ -34,6 +34,12 @@ usermod -aG docker ubuntu 2>/dev/null || true
 
 step "nginx: port 80 redirects to HTTPS and answers Let's Encrypt checks; real client IPs from Cloudflare"
 install -d /var/www/certbot
+# If the host firewall (ufw) is on, let SSH, HTTP and HTTPS in. The AWS
+# security group must allow 22, 80 and 443 as well.
+if ufw status 2>/dev/null | grep -q "Status: active"; then
+  ufw allow OpenSSH >/dev/null
+  ufw allow "Nginx Full" >/dev/null
+fi
 rm -f /etc/nginx/sites-enabled/default
 install -m 644 "$here/nginx/00-default.conf" /etc/nginx/sites-available/00-default.conf
 ln -sf /etc/nginx/sites-available/00-default.conf /etc/nginx/sites-enabled/00-default.conf
