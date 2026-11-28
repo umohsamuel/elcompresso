@@ -82,17 +82,30 @@ pull_secrets() {
   [ -n "$project" ] || die "$app: INFISICAL_PROJECT_ID is empty in infra/deploy.env"
   token=$(infisical_token) || die "could not log in to Infisical (check 'sudo appctl infisical-login')"
 
+  local json skipped
+  json=$(mktemp "$dir/.secrets.XXXXXX"); chmod 600 "$json"
   tmp=$(mktemp "$dir/.env.XXXXXX"); chmod 600 "$tmp"
   if ! INFISICAL_DISABLE_TELEMETRY=1 infisical export --silent --token="$token" \
       --domain="$(infisical_domain)" --projectId="$project" --env="$env" --path="$path" \
-      --format=dotenv --expand=false >"$tmp"; then
-    rm -f "$tmp"; die "$app: could not read secrets from Infisical (project $project, env $env, folder $path)"
+      --format=json --expand=false >"$json"; then
+    rm -f "$json" "$tmp"; die "$app: could not read secrets from Infisical (project $project, env $env, folder $path)"
   fi
   # An empty answer is far more likely a mistake (wrong env or folder, identity
   # removed from the project) than intended; keep the last good secrets.
-  if ! grep -q '=' "$tmp"; then
-    rm -f "$tmp"; die "$app: Infisical returned no secrets for env '$env' folder '$path'; keeping the current .env"
+  if [ "$(jq 'length' "$json" 2>/dev/null || echo 0)" = 0 ]; then
+    rm -f "$json" "$tmp"; die "$app: Infisical returned no secrets for env '$env' folder '$path'; keeping the current .env"
   fi
+  # Write KEY='value' lines, which Docker reads literally ($, \ and " are kept
+  # as-is). A value with a line break or a single quote can't be written that
+  # way, and handing it to Docker anyway makes it print the value in its error,
+  # so such keys are skipped and only their NAMES are reported.
+  jq -r 'sort_by(.key) | .[]
+         | select((.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) and (.value | test("[\n\r'"'"']") | not))
+         | "\(.key)='"'"'\(.value)'"'"'"' "$json" >"$tmp"
+  skipped=$(jq -r '.[] | select((.key | test("^[A-Za-z_][A-Za-z0-9_]*$") | not) or (.value | test("[\n\r'"'"']")))
+                   | .key' "$json" | tr '\n' ' ')
+  rm -f "$json"
+  [ -z "$skipped" ] || printf '\033[33mwarning:\033[0m %s: skipped %s(their values contain a line break or a single quote, which .env files cannot hold)\n' "$app" "$skipped" >&2
   if [ -f "$dir/.env" ] && [ "$(sort "$tmp" | sha256sum)" = "$(sort "$dir/.env" | sha256sum)" ]; then
     rm -f "$tmp"; return 10
   fi
@@ -138,7 +151,7 @@ healthy() {
   for i in $(seq 1 30); do
     ok=1
     for p in $paths; do
-      curl -fsS -o /dev/null --max-time 5 --resolve "$domain:443:127.0.0.1" "https://$domain$p" || ok=0
+      curl -fs -o /dev/null --max-time 5 --resolve "$domain:443:127.0.0.1" "https://$domain$p" || ok=0
     done
     [ $ok = 1 ] && { log "$app is healthy (https://$domain)"; return 0; }
     sleep 3
@@ -177,18 +190,19 @@ cmd_load() { # stdin: `docker save` stream (plain or gzip)
 }
 
 cmd_deploy() { # deploy <app> <tag>; stdin: tar.gz of the repo's infra/ folder
-  local app=$1 tag=$2 dir="$APPS_DIR/$1" stage prev
+  local app=$1 tag=$2 dir="$APPS_DIR/$1" prev
   check_app "$app"; check_tag "$tag"
   docker image inspect "$app:$tag" >/dev/null 2>&1 || die "image $app:$tag is not on the server (run load first)"
 
-  stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
-  tar -xzf - -C "$stage" --no-same-owner --no-same-permissions
-  [ -f "$stage/compose.yaml" ] && [ -f "$stage/deploy.env" ] || die "infra/ must contain compose.yaml and deploy.env"
+  # Global (not local): the EXIT trap runs after this function has returned.
+  STAGE=$(mktemp -d); trap 'rm -rf "${STAGE:-}"' EXIT
+  tar -xzf - -C "$STAGE" --no-same-owner --no-same-permissions
+  [ -f "$STAGE/compose.yaml" ] && [ -f "$STAGE/deploy.env" ] || die "infra/ must contain compose.yaml and deploy.env"
 
   lock
   log "Deploying $app:$tag"
   mkdir -p "$dir/.state"
-  rsync -a --delete --exclude=/.env --exclude=/.state "$stage/" "$dir/"
+  rsync -a --delete --exclude=/.env --exclude=/.state "$STAGE/" "$dir/"
 
   pull_secrets "$app" || [ $? = 10 ] || exit 1
   prev=$(current_tag "$app")
