@@ -6,6 +6,9 @@
 #   .env                                        secrets, pulled from Infisical on every deploy (never edit by hand)
 #   .state/                                     which image tag is running, and the one before it
 #
+# An app whose deploy.env sets SLOTS="<port> <port>" deploys with no downtime:
+# see "zero-downtime slots" below.
+#
 # Secrets change only when you deploy: editing Infisical does nothing until the
 # next deploy or redeploy.
 #
@@ -50,14 +53,71 @@ conf() {
 
 current_tag() { cat "$APPS_DIR/$1/.state/current" 2>/dev/null || true; }
 
+# compose <app> <args...>: docker compose for the app. For a slotted app it
+# acts on the copy serving traffic, unless PROJECT and APP_PORT pick another.
 compose() {
   local app=$1; shift
-  local tag=${IMAGE_TAG:-$(current_tag "$app")}
+  local tag=${IMAGE_TAG:-$(current_tag "$app")} project=${PROJECT:-$app} port=${APP_PORT:-}
   tag=${tag:-none}
-  IMAGE_TAG=$tag docker compose \
-    --project-name "$app" \
+  if [ -z "${PROJECT:-}" ] && slotted "$app"; then
+    port=$(live_port "$app"); project=$(slot_project "$app" "$port")
+  fi
+  env IMAGE_TAG="$tag" ${port:+APP_PORT="$port"} docker compose \
+    --project-name "$project" \
     --project-directory "$APPS_DIR/$app" \
     -f "$APPS_DIR/$app/compose.yaml" "$@"
+}
+
+# ---------------------------------------------------- zero-downtime slots ---
+#
+# SLOTS="<port a> <port b>" in an app's deploy.env: each deploy starts the new
+# version as a second copy (its own compose project, <app>-<port>) on whichever
+# port is free, waits until it is healthy, points nginx at it, and only then
+# stops the old copy. A failed deploy never touches the copy serving traffic.
+# What the app needs:
+#   - compose.yaml publishes 127.0.0.1:${APP_PORT}:<container port>, and each
+#     service has a healthcheck (so `up --wait` means ready);
+#   - nginx reaches it as http://<app>: appctl writes "upstream <app>" to
+#     /etc/nginx/conf.d/appctl-upstream-<app>.conf on every deploy;
+#   - no named volumes (each copy is a separate project), and database
+#     migrations that the version still running can live with.
+
+slots() { conf "$1" SLOTS; }
+slotted() { [ -n "$(slots "$1")" ]; }
+
+# The port serving traffic: from the last slotted deploy, else the first slot
+# (where an app deployed before it had SLOTS is running).
+live_port() {
+  local p
+  p=$(cat "$APPS_DIR/$1/.state/port" 2>/dev/null || true)
+  echo "${p:-$(slots "$1" | awk '{print $1}')}"
+}
+idle_port() { slots "$1" | tr ' ' '\n' | grep -vxF "$(live_port "$1")" | grep -m1 . || true; }
+
+# The compose project of the copy on <port>. Until the first slotted deploy,
+# the running copy is the app's original project, named after the app alone.
+slot_project() { # slot_project <app> <port>
+  if [ ! -f "$APPS_DIR/$1/.state/port" ] && [ "$2" = "$(slots "$1" | awk '{print $1}')" ]; then
+    echo "$1"
+  else
+    echo "$1-$2"
+  fi
+}
+
+# Points "upstream <app>" at 127.0.0.1:<port>, if nginx accepts the result.
+# A reload is graceful: requests in flight finish where they started.
+point_nginx() { # point_nginx <app> <port>
+  local app=$1 port=$2 file="/etc/nginx/conf.d/appctl-upstream-$1.conf" backup=""
+  if [ -f "$file" ]; then backup=$(mktemp); cp "$file" "$backup"; fi
+  printf '# Written by appctl on each deploy of %s: the copy serving traffic.\nupstream %s {\n    server 127.0.0.1:%s;\n}\n' \
+    "$app" "$app" "$port" >"$file"
+  if ! nginx -t 2>/tmp/nginx-test.log; then
+    cat /tmp/nginx-test.log >&2
+    if [ -n "$backup" ]; then mv "$backup" "$file"; else rm -f "$file"; fi
+    return 1
+  fi
+  rm -f "$backup"
+  systemctl reload nginx
 }
 
 # ---------------------------------------------------------------- secrets ---
@@ -195,6 +255,7 @@ cmd_load() { # stdin: `docker save` stream (plain or gzip)
 # Rolls out image <app>:<tag> with freshly pulled secrets. If the app doesn't
 # come up healthy, puts back the previous secrets and the previous image.
 rollout() { # rollout <app> <tag>
+  slotted "$1" && { rollout_slots "$@"; return; }
   local app=$1 tag=$2 dir="$APPS_DIR/$1" prev
   prev=$(current_tag "$app")
   [ -f "$dir/.env" ] && cp -p "$dir/.env" "$dir/.env.prev"
@@ -224,19 +285,66 @@ rollout() { # rollout <app> <tag>
   die "deploy of $app:$tag failed"
 }
 
+# Zero-downtime rollout (see "zero-downtime slots"): the running copy keeps
+# serving until the new one is healthy, and is left alone if it never is.
+rollout_slots() { # rollout_slots <app> <tag>
+  local app=$1 tag=$2 dir="$APPS_DIR/$1" prev live idle old new
+  prev=$(current_tag "$app"); live=$(live_port "$app"); idle=$(idle_port "$app")
+  [ -n "$idle" ] || die "$app: SLOTS in deploy.env needs two different ports"
+  old=$(slot_project "$app" "$live"); new="$app-$idle"
+  [ -f "$dir/.env" ] && cp -p "$dir/.env" "$dir/.env.prev"
+  pull_secrets "$app" || [ $? = 10 ] || exit 1
+
+  log "Starting $app:$tag beside the running copy (port $idle; port $live keeps serving)"
+  if ( PROJECT=$new APP_PORT=$idle start "$app" "$tag" ) && point_nginx "$app" "$idle"; then
+    if ( install_nginx_site "$app" ) && healthy "$app"; then
+      rm -f "$dir/.env.prev"
+      sleep 5 # requests that began on the old copy finish
+      PROJECT=$old APP_PORT=$live compose "$app" down --remove-orphans --timeout 30 \
+        || printf '\033[33mwarning:\033[0m could not stop the old copy (project %s)\n' "$old" >&2
+      echo "$idle" >"$dir/.state/port"
+      if [ "$prev" != "$tag" ]; then
+        echo "$tag" >"$dir/.state/current"
+        [ -n "$prev" ] && echo "$prev" >"$dir/.state/previous"
+        echo "$tag" >>"$dir/.state/history"
+      fi
+      prune_images "$app"
+      compose "$app" ps
+      log "Deployed $app:$tag with no downtime (port $idle)"
+      return 0
+    fi
+    log "Pointing nginx back at the running copy (port $live)"
+    point_nginx "$app" "$live" || true
+  fi
+
+  PROJECT=$new APP_PORT=$idle compose "$app" ps >&2 || true
+  PROJECT=$new APP_PORT=$idle compose "$app" logs --tail=60 >&2 || true
+  PROJECT=$new APP_PORT=$idle compose "$app" down --remove-orphans --timeout 10 >/dev/null 2>&1 || true
+  [ -f "$dir/.env.prev" ] && mv "$dir/.env.prev" "$dir/.env"
+  # From a failed deploy: put back the files the running copy was started
+  # with, so a later redeploy or rollback doesn't pick up the failed ones.
+  if [ -f "${PREV_FILES:-}/compose.yaml" ]; then
+    log "Putting back the previous compose.yaml, deploy.env and nginx.conf"
+    rsync -a --delete --exclude=/.env --exclude=/.env.prev --exclude=/.state "$PREV_FILES/" "$dir/"
+    ( install_nginx_site "$app" ) || true
+  fi
+  die "deploy of $app:$tag failed; $app:${prev:-none} kept serving on port $live throughout"
+}
+
 cmd_deploy() { # deploy <app> <tag>; stdin: tar.gz of the repo's infra/ folder
   local app=$1 tag=$2 dir="$APPS_DIR/$1"
   check_app "$app"; check_tag "$tag"
   docker image inspect "$app:$tag" >/dev/null 2>&1 || die "image $app:$tag is not on the server (run load first)"
 
   # Global (not local): the EXIT trap runs after this function has returned.
-  STAGE=$(mktemp -d); trap 'rm -rf "${STAGE:-}"' EXIT
+  STAGE=$(mktemp -d); PREV_FILES=$(mktemp -d); trap 'rm -rf "${STAGE:-}" "${PREV_FILES:-}"' EXIT
   tar -xzf - -C "$STAGE" --no-same-owner --no-same-permissions
   [ -f "$STAGE/compose.yaml" ] && [ -f "$STAGE/deploy.env" ] || die "infra/ must contain compose.yaml and deploy.env"
 
   lock
   log "Deploying $app:$tag"
   mkdir -p "$dir/.state"
+  rsync -a --exclude=/.env --exclude=/.env.prev --exclude=/.state "$dir/" "$PREV_FILES/"
   rsync -a --delete --exclude=/.env --exclude=/.env.prev --exclude=/.state "$STAGE/" "$dir/"
   rollout "$app" "$tag"
 }
@@ -259,6 +367,11 @@ cmd_rollback() {
   docker image inspect "$app:$prev" >/dev/null 2>&1 || die "image $app:$prev was already removed"
   lock
   log "Rolling $app back from $cur to $prev"
+  if slotted "$app"; then
+    rollout_slots "$app" "$prev"
+    echo "$prev" >"$dir/.state/current"; echo "$cur" >"$dir/.state/previous"
+    return
+  fi
   start "$app" "$prev"
   echo "$prev" >"$dir/.state/current"; echo "$cur" >"$dir/.state/previous"
   healthy "$app" || die "$app:$prev is not healthy either"
