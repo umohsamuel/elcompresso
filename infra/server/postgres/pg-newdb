@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# pg-newdb <name>: create role <name> and database <name> with a random
+# password, and write the connection string (for a container on this server)
+# to /etc/appdb/<name>.url. Prints where it is, never the password.
+set -euo pipefail
+name=${1:?usage: pg-newdb <name>}
+[[ $name =~ ^[a-z][a-z0-9_]*$ ]] || { echo "name: lowercase letters, digits and _" >&2; exit 1; }
+file=/etc/appdb/$name.url
+if [ -s "$file" ]; then echo "$name already exists ($file)"; exit 0; fi
+pw=$(openssl rand -hex 24)
+sudo -u postgres psql -q -v ON_ERROR_STOP=1 -v name="$name" -v pw="$pw" <<'SQL'
+SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'name', :'pw') \gexec
+SELECT format('CREATE DATABASE %I OWNER %I', :'name', :'name') \gexec
+SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'name') \gexec
+SQL
+umask 077
+printf 'postgres://%s:%s@host.docker.internal:5432/%s?sslmode=disable\n' "$name" "$pw" "$name" >"$file"
+echo "created role and database $name"
+echo "connection string: sudo cat $file  (put it in the app's DATABASE_URL in Infisical)"

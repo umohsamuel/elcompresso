@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# pg-import <app> <db> [VAR]: copy the database an app uses now (the URL in VAR
+# of /opt/apps/<app>/.env, default DATABASE_URL, e.g. Neon) into the local
+# database <db>, replacing what is there. Run it just before pointing the app
+# at the local database, so nothing written in between is lost.
+# The connection string is read here and never printed.
+set -euo pipefail
+app=${1:?usage: pg-import <app> <db> [VAR]} db=${2:?usage: pg-import <app> <db> [VAR]} var=${3:-DATABASE_URL}
+envfile=${APPS_DIR:-/opt/apps}/$app/.env
+[ -s "/etc/appdb/$db.url" ] || { echo "no local database $db: run pg-newdb $db first" >&2; exit 1; }
+src=$(sed -n "s/^${var}=//p" "$envfile" | tail -1)
+src=${src#\"}; src=${src%\"}; src=${src#\'}; src=${src%\'}
+[ -n "$src" ] || { echo "$var not found in $envfile" >&2; exit 1; }
+case $src in *@localhost*|*@127.0.0.1*|*@host.docker.internal*)
+  echo "$app already uses a database on this server; nothing to import" >&2; exit 1;; esac
+# Neon's pooled host (-pooler) runs PgBouncer; dump from the direct host.
+src=${src/-pooler./.}
+
+dump=$(mktemp /tmp/pg-import.XXXXXX)
+trap 'rm -f "$dump"' EXIT
+echo "dumping $app's current database..."
+pg_dump --format=custom --no-owner --no-acl --file="$dump" "$src" 2> >(sed 's#postgres\(ql\)\?://[^ ]*#<url>#g' >&2)
+echo "dump: $(du -h "$dump" | cut -f1)"
+
+echo "replacing local database $db..."
+chown postgres "$dump"
+sudo -u postgres dropdb --if-exists --force "$db"
+sudo -u postgres createdb -O "$db" "$db"
+sudo -u postgres psql -q -d "$db" -c "REVOKE ALL ON DATABASE \"$db\" FROM PUBLIC; ALTER SCHEMA public OWNER TO \"$db\";"
+sudo -u postgres pg_restore --no-owner --no-acl --role="$db" --exit-on-error -d "$db" "$dump"
+
+echo "rows per table in the local copy:"
+sudo -u postgres psql -d "$db" -c "ANALYZE" >/dev/null
+sudo -u postgres psql -d "$db" -At -c "
+  SELECT format('  %-28s %s', c.relname, (xpath('/row/n/text()', query_to_xml(format('SELECT count(*) AS n FROM %I.%I', n.nspname, c.relname), false, true, '')))[1]::text)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"
+echo "done: $db now holds a copy of $app's data"
