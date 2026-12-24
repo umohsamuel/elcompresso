@@ -110,6 +110,7 @@ elcompresso/infra/
 /etc/nginx/sites-enabled/     00-default.conf + one <app>.conf per app
 /etc/letsencrypt/live/<domain>/   TLS certificates (auto-renewed by certbot's timer)
 /etc/appdb/<db>.url           each app database's connection string (root-only)
+/etc/appdb/<db>.pgenv         the same as PGHOST, PGUSER, ... lines (root-only)
 /var/backups/postgres/<db>/   nightly database dumps, 14 days kept
 ```
 
@@ -458,6 +459,11 @@ can only open its own database. There are no compute hours to run out of, unlike
    `DATABASE_URL` from `/opt/apps/<app>/.env` without printing it, and lists the row counts.
 4. Put the new connection string in Infisical as the app's `DATABASE_URL`
    (`sudo cat /etc/appdb/<db>.url` on the server), then redeploy with secrets only.
+
+   Apps that use separate `PGHOST`, `PGUSER`, ... variables instead of a URL (kakcil):
+   copy the values from `sudo cat /etc/appdb/<db>.pgenv` instead (it sets
+   `PGSSLMODE=disable`; the app must then connect without TLS), and in step 3 pass `PG`
+   as the variable: `sudo pg-import <app> <db> PG`.
 5. Keep the old database for a week or two before deleting it.
 
 Backups: `pg-backup.timer` dumps every app database nightly to `/var/backups/postgres`.
