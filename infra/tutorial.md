@@ -96,6 +96,7 @@ elcompresso/infra/
     appctl                  the deploy tool, installed as /usr/local/sbin/appctl
     nginx/00-default.conf   port 80: Let's Encrypt checks + redirect to https
     nginx/ssl.conf          shared TLS settings
+    postgres/               shared Postgres for the apps (setup.sh, pg-newdb, pg-import, pg-backup)
   tutorial.md               this file
 ```
 
@@ -108,6 +109,8 @@ elcompresso/infra/
 /etc/infisical/identity.env   the server's Infisical login (root-only)
 /etc/nginx/sites-enabled/     00-default.conf + one <app>.conf per app
 /etc/letsencrypt/live/<domain>/   TLS certificates (auto-renewed by certbot's timer)
+/etc/appdb/<db>.url           each app database's connection string (root-only)
+/var/backups/postgres/<db>/   nightly database dumps, 14 days kept
 ```
 
 ### Ports (all on 127.0.0.1, only nginx is public)
@@ -435,6 +438,36 @@ gh variable set DEPLOY_KNOWN_HOSTS -R umohsamuel/<repo> --body "$(ssh-keyscan <n
 ```
 
 ---
+
+### 7.8 Move an app's database onto the server's Postgres
+
+Postgres 18 runs on the host (installed by `server/postgres/setup.sh`). It listens on
+localhost and the Docker bridge only, never on the public interface, and each app's role
+can only open its own database. There are no compute hours to run out of, unlike Neon.
+
+1. Create the database (once): `ssh -i <admin key> ubuntu@<server> 'sudo pg-newdb <db>'`
+2. In the app's `infra/compose.yaml` (or wherever its service is defined), let the
+   container reach the host:
+   ```yaml
+       extra_hosts:
+         - "host.docker.internal:host-gateway"
+   ```
+   and deploy that.
+3. When you are ready to switch, copy the current data in (this replaces the local copy, so
+   do it right before step 4): `sudo pg-import <app> <db>`. It reads the app's current
+   `DATABASE_URL` from `/opt/apps/<app>/.env` without printing it, and lists the row counts.
+4. Put the new connection string in Infisical as the app's `DATABASE_URL`
+   (`sudo cat /etc/appdb/<db>.url` on the server), then redeploy with secrets only.
+5. Keep the old database for a week or two before deleting it.
+
+Backups: `pg-backup.timer` dumps every app database nightly to `/var/backups/postgres`.
+Restore one with
+`sudo -u postgres pg_restore --clean --if-exists --no-owner --role=<db> -d <db> <file>`.
+For a copy off the server, keep the app's old Neon database: put its connection string in
+Infisical as `NEON_DB_URL` next to `DATABASE_URL`, deploy, then
+`echo "<app> NEON_DB_URL" | sudo tee /etc/appdb/<db>.offsite`. Each night's dump is then
+also restored into Neon, replacing what is there (Neon wakes for a minute or two a night).
+If the server is lost, point `DATABASE_URL` back at Neon and redeploy.
 
 ## 8. Troubleshooting
 
