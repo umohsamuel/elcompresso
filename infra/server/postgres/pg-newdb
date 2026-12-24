@@ -1,12 +1,28 @@
 #!/usr/bin/env bash
 # pg-newdb <name>: create role <name> and database <name> with a random
 # password, and write the connection string (for a container on this server)
-# to /etc/appdb/<name>.url. Prints where it is, never the password.
+# to /etc/appdb/<name>.url (and as PG* variables to /etc/appdb/<name>.pgenv).
+# Prints where they are, never the password.
 set -euo pipefail
 name=${1:?usage: pg-newdb <name>}
 [[ $name =~ ^[a-z][a-z0-9_]*$ ]] || { echo "name: lowercase letters, digits and _" >&2; exit 1; }
-file=/etc/appdb/$name.url
-if [ -s "$file" ]; then echo "$name already exists ($file)"; exit 0; fi
+file=/etc/appdb/$name.url pgenv=/etc/appdb/$name.pgenv
+# The same login as separate libpq variables, for apps that don't take a URL.
+write_pgenv() {
+  umask 077
+  printf 'PGHOST=host.docker.internal\nPGPORT=5432\nPGDATABASE=%s\nPGUSER=%s\nPGPASSWORD=%s\nPGSSLMODE=disable\nPGCHANNELBINDING=disable\n' \
+    "$name" "$name" "$1" >"$pgenv"
+}
+if [ -s "$file" ]; then
+  if [ ! -s "$pgenv" ]; then
+    pw=$(sed -E 's#^postgres://[^:]+:([^@]+)@.*#\1#' "$file")
+    write_pgenv "$pw"
+    echo "$name already exists; wrote $pgenv"
+  else
+    echo "$name already exists ($file, $pgenv)"
+  fi
+  exit 0
+fi
 pw=$(openssl rand -hex 24)
 sudo -u postgres psql -q -v ON_ERROR_STOP=1 -v name="$name" -v pw="$pw" <<'SQL'
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'name', :'pw') \gexec
@@ -15,5 +31,7 @@ SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'name') \gexec
 SQL
 umask 077
 printf 'postgres://%s:%s@host.docker.internal:5432/%s?sslmode=disable\n' "$name" "$pw" "$name" >"$file"
+write_pgenv "$pw"
 echo "created role and database $name"
-echo "connection string: sudo cat $file  (put it in the app's DATABASE_URL in Infisical)"
+echo "connection string: sudo cat $file  (the app's DATABASE_URL in Infisical)"
+echo "as PG* variables:  sudo cat $pgenv  (for apps that use PGHOST, PGUSER and so on)"
